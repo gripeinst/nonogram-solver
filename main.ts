@@ -71,7 +71,9 @@ function verify(p: Puzzle, g: Uint8Array): boolean {
 }
 
 // A difference-map run: `cap` iterations at most; the grid when it verifies, else null.
+let lastIters = 0;
 function attempt(p: Puzzle, cap: number, beta: number, weight: number, init: number): Uint8Array | null {
+  lastIters = cap;
   const { W, H, rows, cols } = p;
   const N = W * H, S = Math.max(W, H) + 1;
   const dp = new Float64Array((S + 1) * (S + 1));
@@ -115,7 +117,7 @@ function attempt(p: Puzzle, cap: number, beta: number, weight: number, init: num
     if ((it & 15) === 15 || it === cap - 1) {
       const g = new Uint8Array(N);
       for (let i = 0; i < N; i++) g[i] = A[i] + C[i] >= 1 ? 1 : 0;
-      if (verify(p, g)) return g;
+      if (verify(p, g)) { lastIters = it + 1; return g; }
     }
   }
   return null;
@@ -136,9 +138,9 @@ const CONFIG: number[][] = [
   [0.5, 0.35, -3, 0],
   [0.45, 0.55, -4, 1],
 ];
-const FIRST_CAP = Number(process.env.NGRAM_FIRST ?? 1200);
-const RETRY_CAP = Number(process.env.NGRAM_RETRY ?? 2600);
-const TOTAL_ITERS = Number(process.env.NGRAM_TOTAL ?? 18000);
+const FIRST_CAP = 3500;
+const RETRY_CAP = 3500;
+const TOTAL_ITERS = 15000;
 
 function solveOne(p: Puzzle, cfg: number[], cap: number): Uint8Array | null {
   const q = cfg[3] ? transpose(p) : p;
@@ -160,20 +162,21 @@ function main(): void {
     done.push(null);
   }
   let left = TOTAL_ITERS;
-  const cap1 = Math.min(FIRST_CAP, left);
-  for (let k = 0; k < ids.length; k++) {
-    if (left <= 0) break;
-    const cap = Math.min(cap1, left);
+  for (let k = 0; k < ids.length && left > 0; k++) {
+    const cap = Math.min(FIRST_CAP, left);
     done[k] = solveOne(puzzles[k], CONFIG[0], cap);
-    left -= cap;
+    left -= lastIters;
   }
   for (let c = 1; c < CONFIG.length && left > 200; c++) {
+    let moved = false;
     for (let k = 0; k < ids.length && left > 200; k++) {
       if (done[k]) continue;
       const cap = Math.min(RETRY_CAP, left);
       done[k] = solveOne(puzzles[k], CONFIG[c], cap);
-      left -= cap;
+      left -= lastIters;
+      moved = true;
     }
+    if (!moved) break;
   }
   if (process.env.NGRAM_DEBUG) console.error('left', left, 'solved', done.filter(Boolean).length);
   for (let k = 0; k < ids.length; k++) {
