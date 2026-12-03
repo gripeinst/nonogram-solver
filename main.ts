@@ -1,281 +1,191 @@
-// nonogram solver: exact line DP to a fixed point, full probing, then a bounded
-// depth-first search. Budgets are counted in line solves (work), never time, so
-// two runs on one set write the same bytes.
+// nonogram solver: divide and concur (difference map) over exact per-line
+// projections, with restarts and a bounded, deterministic iteration budget.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const U = 0, F = 1, E = 2;
+type Puzzle = { W: number; H: number; rows: number[][]; cols: number[][] };
 
-class Solver {
-  W: number; H: number; R: number[][]; C: number[][];
-  S: number;
-  fwd: Uint8Array; bwd: Uint8Array;
-  ep: Int32Array; fp: Int32Array; mark: Int32Array; canE: Uint8Array;
-  rb: Uint8Array; ro: Uint8Array; cb: Uint8Array; co: Uint8Array;
-  q: Int32Array; inR: Uint8Array; inC: Uint8Array;
-  work = 0;
-  cap = Infinity;
-  sol: Uint8Array | null = null;
-
-  constructor(W: number, H: number, R: number[][], C: number[][]) {
-    this.W = W; this.H = H; this.R = R; this.C = C;
-    const S = Math.max(W, H) + 2;
-    this.S = S;
-    this.fwd = new Uint8Array(S * S);
-    this.bwd = new Uint8Array(S * S);
-    this.ep = new Int32Array(S);
-    this.fp = new Int32Array(S);
-    this.mark = new Int32Array(S);
-    this.canE = new Uint8Array(S);
-    this.rb = new Uint8Array(S); this.ro = new Uint8Array(S);
-    this.cb = new Uint8Array(S); this.co = new Uint8Array(S);
-    this.q = new Int32Array(W * H + W + H + 16);
-    this.inR = new Uint8Array(H); this.inC = new Uint8Array(W);
-  }
-
-  // One line solved exactly: `out` gets every cell all fitting arrangements agree on.
-  line(cells: Uint8Array, clue: number[], L: number, out: Uint8Array): boolean {
-    this.work++;
-    const S = this.S, k = clue.length;
-    const ep = this.ep, fp = this.fp, fwd = this.fwd, bwd = this.bwd;
-    let e = 0, f = 0;
-    ep[0] = 0; fp[0] = 0;
-    for (let i = 0; i < L; i++) {
-      const c = cells[i];
-      if (c === E) e++;
-      else if (c === F) f++;
-      ep[i + 1] = e; fp[i + 1] = f;
-    }
-    for (let i = 0; i <= L; i++) fwd[i] = fp[i] === 0 ? 1 : 0;
-    for (let j = 1; j <= k; j++) {
-      const len = clue[j - 1], base = j * S, prev = (j - 1) * S;
-      for (let i = 0; i <= L; i++) {
-        let ok = 0;
-        if (i > 0 && fwd[base + i - 1] && cells[i - 1] !== F) ok = 1;
-        const s = i - len;
-        if (!ok && s >= 0 && ep[i] - ep[s] === 0) {
-          if (j === 1) ok = fwd[s];
-          else ok = s >= 1 && cells[s - 1] !== F && fwd[prev + s - 1] ? 1 : 0;
-        }
-        fwd[base + i] = ok;
-      }
-    }
-    if (!fwd[k * S + L]) return false;
-    const bk = k * S;
-    for (let i = 0; i <= L; i++) bwd[bk + i] = fp[L] - fp[i] === 0 ? 1 : 0;
-    for (let j = k - 1; j >= 0; j--) {
-      const len = clue[j], base = j * S, next = (j + 1) * S;
-      for (let i = L; i >= 0; i--) {
-        let ok = 0;
-        if (i < L && bwd[base + i + 1] && cells[i] !== F) ok = 1;
-        const e2 = i + len;
-        if (!ok && e2 <= L && ep[e2] - ep[i] === 0) {
-          if (j === k - 1) ok = bwd[bk + e2];
-          else ok = e2 < L && cells[e2] !== F && bwd[next + e2 + 1] ? 1 : 0;
-        }
-        bwd[base + i] = ok;
-      }
-    }
-    const canE = this.canE, mark = this.mark;
-    for (let i = 0; i < L; i++) canE[i] = 0;
-    for (let j = 0; j <= k; j++) {
-      const base = j * S;
-      for (let i = 0; i < L; i++) {
-        if (cells[i] !== F && fwd[base + i] && bwd[base + i + 1]) canE[i] = 1;
-      }
-    }
-    for (let i = 0; i <= L; i++) mark[i] = 0;
-    for (let j = 0; j < k; j++) {
-      const len = clue[j], base = j * S, next = (j + 1) * S;
-      for (let s = 0; s + len <= L; s++) {
-        if (ep[s + len] - ep[s] !== 0) continue;
-        const left = j === 0
-          ? fwd[s]
-          : s >= 1 && cells[s - 1] !== F && fwd[base + s - 1] ? 1 : 0;
-        if (!left) continue;
-        const e2 = s + len;
-        const right = j === k - 1
-          ? bwd[bk + e2]
-          : e2 < L && cells[e2] !== F && bwd[next + e2 + 1] ? 1 : 0;
-        if (!right) continue;
-        mark[s]++; mark[e2]--;
-      }
-    }
-    let run = 0;
-    for (let i = 0; i < L; i++) {
-      run += mark[i];
-      const cf = run > 0, ce = canE[i] === 1;
-      if (!cf && !ce) return false;
-      out[i] = cf && ce ? U : cf ? F : E;
-    }
-    return true;
-  }
-
-  // Line solving to a fixed point from the dirty cell (-1 = everything).
-  propagate(grid: Uint8Array, dirty: number): boolean {
-    const W = this.W, H = this.H, q = this.q, inR = this.inR, inC = this.inC;
-    const rb = this.rb, ro = this.ro, cb = this.cb, co = this.co;
-    for (let i = 0; i < H; i++) inR[i] = 0;
-    for (let i = 0; i < W; i++) inC[i] = 0;
-    let qh = 0, qt = 0;
-    if (dirty < 0) {
-      for (let y = 0; y < H; y++) { inR[y] = 1; q[qt++] = y; }
-      for (let x = 0; x < W; x++) { inC[x] = 1; q[qt++] = H + x; }
-    } else {
-      const y = (dirty / W) | 0, x = dirty % W;
-      inR[y] = 1; q[qt++] = y;
-      inC[x] = 1; q[qt++] = H + x;
-    }
-    while (qh < qt) {
-      const item = q[qh++];
-      if (item < H) {
-        const y = item, base = y * W;
-        inR[y] = 0;
-        for (let x = 0; x < W; x++) rb[x] = grid[base + x];
-        if (!this.line(rb, this.R[y], W, ro)) return false;
-        for (let x = 0; x < W; x++) {
-          const v = ro[x];
-          if (v !== rb[x]) {
-            grid[base + x] = v;
-            if (!inC[x]) { inC[x] = 1; q[qt++] = H + x; }
-          }
-        }
-      } else {
-        const x = item - H;
-        inC[x] = 0;
-        for (let y = 0; y < H; y++) cb[y] = grid[y * W + x];
-        if (!this.line(cb, this.C[x], H, co)) return false;
-        for (let y = 0; y < H; y++) {
-          const v = co[y];
-          if (v !== cb[y]) {
-            grid[y * W + x] = v;
-            if (!inR[y]) { inR[y] = 1; q[qt++] = y; }
-          }
-        }
-      }
-    }
-    return true;
-  }
-
-  // Probing: try each unknown cell both ways; a value that contradicts is ruled out and
-  // the cells both trials agree on are set. Stops at `limit` work from the start.
-  probe(grid: Uint8Array, limit: number): boolean {
-    const start = this.work;
-    let moved = true;
-    while (moved) {
-      moved = false;
-      for (let cell = 0; cell < grid.length; cell++) {
-        if (grid[cell] !== U) continue;
-        if (this.work - start > limit || this.work > this.cap) return true;
-        const g1 = grid.slice();
-        g1[cell] = F;
-        if (!this.propagate(g1, cell)) {
-          grid[cell] = E;
-          if (!this.propagate(grid, cell)) return false;
-          moved = true;
-          continue;
-        }
-        const g2 = grid.slice();
-        g2[cell] = E;
-        if (!this.propagate(g2, cell)) {
-          grid[cell] = F;
-          if (!this.propagate(grid, cell)) return false;
-          moved = true;
-          continue;
-        }
-        let changed = false;
-        for (let i = 0; i < grid.length; i++) {
-          if (grid[i] === U && g1[i] === g2[i] && g1[i] !== U) {
-            grid[i] = g1[i];
-            changed = true;
-          }
-        }
-        if (changed) {
-          if (!this.propagate(grid, -1)) return false;
-          moved = true;
-        }
-      }
-    }
-    return true;
-  }
-
-  search(grid: Uint8Array, depth: number, limit: number): boolean {
-    if (this.work > limit || this.work > this.cap) return false;
-    if (depth > 4000) return false;
-    const W = this.W, H = this.H;
-    let best = -1, bestCount = Infinity;
-    for (let y = 0; y < H; y++) {
-      let n = 0, first = -1;
-      const base = y * W;
-      for (let x = 0; x < W; x++) {
-        if (grid[base + x] === U) { n++; if (first < 0) first = base + x; }
-      }
-      if (n > 0 && n < bestCount) { bestCount = n; best = first; }
-    }
-    for (let x = 0; x < W; x++) {
-      let n = 0, first = -1;
-      for (let y = 0; y < H; y++) {
-        if (grid[y * W + x] === U) { n++; if (first < 0) first = y * W + x; }
-      }
-      if (n > 0 && n < bestCount) { bestCount = n; best = first; }
-    }
-    if (best < 0) { this.sol = grid; return true; }
-    for (let pass = 0; pass < 2; pass++) {
-      const g = grid.slice();
-      g[best] = pass === 0 ? F : E;
-      if (this.propagate(g, best) && this.search(g, depth + 1, limit)) return true;
-      if (this.work > limit) return false;
-    }
-    return false;
-  }
-
-  // Returns the solved grid when found; otherwise the most settled grid, never null.
-  run(probeBudget: number, dfsBudget: number): Uint8Array {
-    const grid = new Uint8Array(this.W * this.H);
-    if (!this.propagate(grid, -1)) return grid;
-    if (!this.probe(grid, probeBudget)) return grid;
-    if (this.search(grid, 0, this.work + dfsBudget)) return this.sol!;
-    return grid;
-  }
-}
-
-function clue(l: string): number[] {
+const num = (l: string): number[] => {
   const t = l.trim();
   return t === '0' || t === '' ? [] : t.split(' ').map(Number);
+};
+
+function parse(file: string): Puzzle {
+  const lines = readFileSync(file, 'utf8').split('\n');
+  const [W, H] = lines[0].trim().split(' ').map(Number);
+  return { W, H, rows: lines.slice(1, 1 + H).map(num), cols: lines.slice(1 + H, 1 + H + W).map(num) };
 }
 
-// The generator's tiers fix each index's size: 1-4 are at most 30 a side, 5-6 40 to 50,
-// 7-10 60 to 70. Work is shared by that shape: small puzzles settle at once, the middle
-// two take probing (and a little search), the largest do not yield to this solver at all.
-const PROBE_CAP = [30000, 30000, 30000, 30000, 200000, 200000, 10000, 10000, 10000, 10000];
-const DFS_CAP = [30000, 30000, 30000, 30000, 130000, 130000, 10000, 10000, 10000, 10000];
-const WORK_TOTAL = 400000;
+// Nearest binary line to real w under squared distance among the lines `clue` allows.
+// Maximising sum_{filled i}(2 w_i - 1) is the same problem; a block DP solves it.
+function projLine(w: Float64Array, clue: number[], L: number, out: Uint8Array, dp: Float64Array, ch: Int8Array): void {
+  const k = clue.length, S = L + 1;
+  const pref = projLine.prefp || (projLine.prefp = new Float64Array(4096));
+  pref[0] = 0;
+  for (let i = 0; i < L; i++) pref[i + 1] = pref[i] + 2 * w[i] - 1;
+  for (let i = 0; i <= L; i++) dp[i] = 0;
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1], base = j * S, prev = (j - 1) * S;
+    for (let i = 0; i <= L; i++) {
+      let best = i > 0 ? dp[base + i - 1] : -1e18;
+      let how = 0;
+      const s = i - len;
+      if (s >= 0) {
+        const rest = j === 1 ? 0 : s >= 1 ? dp[prev + s - 1] : -1e18;
+        if (rest > -1e17 && rest + pref[i] - pref[s] > best) { best = rest + pref[i] - pref[s]; how = 1; }
+      }
+      dp[base + i] = best;
+      ch[base + i] = how;
+    }
+  }
+  for (let i = 0; i < L; i++) out[i] = 0;
+  let i = L;
+  for (let j = k; j >= 1; j--) {
+    while (i > 0 && ch[j * S + i] === 0) i--;
+    if (i <= 0) break;
+    const len = clue[j - 1], s = i - len;
+    for (let t = s; t < i; t++) out[t] = 1;
+    i = s - 1;
+  }
+}
+
+function verify(p: Puzzle, g: Uint8Array): boolean {
+  const { W, H, rows, cols } = p;
+  const ok = (cl: number[], xs: number[]): boolean => {
+    const out: number[] = [];
+    let run = 0;
+    for (const c of xs) { if (c) run++; else if (run > 0) { out.push(run); run = 0; } }
+    if (run > 0) out.push(run);
+    return out.length === cl.length && out.every((v, i) => v === cl[i]);
+  };
+  const line: number[] = new Array(Math.max(W, H));
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) line[x] = g[y * W + x];
+    if (!ok(rows[y], line.slice(0, W))) return false;
+  }
+  for (let x = 0; x < W; x++) {
+    for (let y = 0; y < H; y++) line[y] = g[y * W + x];
+    if (!ok(cols[x], line.slice(0, H))) return false;
+  }
+  return true;
+}
+
+// A difference-map run: `cap` iterations at most; the grid when it verifies, else null.
+function attempt(p: Puzzle, cap: number, beta: number, weight: number, init: number): Uint8Array | null {
+  const { W, H, rows, cols } = p;
+  const N = W * H, S = Math.max(W, H) + 1;
+  const dp = new Float64Array((S + 1) * (S + 1));
+  const ch = new Int8Array((S + 1) * (S + 1));
+  const buf = new Float64Array(S), out = new Uint8Array(S);
+  const projRows = (src: Float64Array, dst: Float64Array): void => {
+    for (let y = 0; y < H; y++) {
+      const b = y * W;
+      for (let x = 0; x < W; x++) buf[x] = src[b + x];
+      projLine(buf, rows[y], W, out, dp, ch);
+      for (let x = 0; x < W; x++) dst[b + x] = out[x];
+    }
+  };
+  const projCols = (src: Float64Array, dst: Float64Array): void => {
+    for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) buf[y] = src[y * W + x];
+      projLine(buf, cols[x], H, out, dp, ch);
+      for (let y = 0; y < H; y++) dst[y * W + x] = out[y];
+    }
+  };
+  const A = new Float64Array(N), C = new Float64Array(N);
+  if (init < 0) {
+    let s = ((-init * 2654435761) >>> 0) || 1;
+    for (let i = 0; i < N; i++) {
+      s ^= s << 13; s >>>= 0; s ^= s >>> 17; s ^= s << 5; s >>>= 0;
+      const v = s / 4294967296;
+      A[i] = v; C[i] = v;
+    }
+  } else {
+    A.fill(init); C.fill(init);
+  }
+  const M = new Float64Array(N), Y = new Float64Array(N), P = new Float64Array(N);
+  for (let it = 0; it < cap; it++) {
+    for (let i = 0; i < N; i++) M[i] = weight * A[i] + (1 - weight) * C[i];
+    for (let i = 0; i < N; i++) Y[i] = 2 * M[i] - A[i];
+    projRows(Y, P);
+    for (let i = 0; i < N; i++) A[i] += beta * (P[i] - M[i]);
+    for (let i = 0; i < N; i++) Y[i] = 2 * M[i] - C[i];
+    projCols(Y, P);
+    for (let i = 0; i < N; i++) C[i] += beta * (P[i] - M[i]);
+    if ((it & 15) === 15 || it === cap - 1) {
+      const g = new Uint8Array(N);
+      for (let i = 0; i < N; i++) g[i] = A[i] + C[i] >= 1 ? 1 : 0;
+      if (verify(p, g)) return g;
+    }
+  }
+  return null;
+}
+
+function transpose(p: Puzzle): Puzzle {
+  return { W: p.H, H: p.W, rows: p.cols, cols: p.rows };
+}
+
+// [beta, weight, init, transposed]
+const CONFIG: number[][] = [
+  [0.5, 0.5, 0.5, 0],
+  [0.5, 0.5, 0, 1],
+  [0.5, 0.5, -1, 0],
+  [0.5, 0.65, 0.5, 1],
+  [0.4, 0.5, -2, 0],
+  [0.6, 0.5, 0.5, 1],
+  [0.5, 0.35, -3, 0],
+  [0.45, 0.55, -4, 1],
+];
+const FIRST_CAP = Number(process.env.NGRAM_FIRST ?? 1200);
+const RETRY_CAP = Number(process.env.NGRAM_RETRY ?? 2600);
+const TOTAL_ITERS = Number(process.env.NGRAM_TOTAL ?? 18000);
+
+function solveOne(p: Puzzle, cfg: number[], cap: number): Uint8Array | null {
+  const q = cfg[3] ? transpose(p) : p;
+  const g = attempt(q, cap, cfg[0], cfg[1], cfg[2]);
+  if (!g || !cfg[3]) return g;
+  const W = p.W, H = p.H, r = new Uint8Array(W * H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) r[y * W + x] = g[x * H + y];
+  return r;
+}
 
 function main(): void {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   const ids = readdirSync(I).sort();
-  let left = WORK_TOTAL;
+  const puzzles: Puzzle[] = [];
+  const done: (Uint8Array | null)[] = [];
+  for (const id of ids) {
+    puzzles.push(parse(join(I, id, 'puzzle.txt')));
+    done.push(null);
+  }
+  let left = TOTAL_ITERS;
+  const cap1 = Math.min(FIRST_CAP, left);
   for (let k = 0; k < ids.length; k++) {
-    const id = ids[k];
-    const lines = readFileSync(join(I, id, 'puzzle.txt'), 'utf8').split('\n');
-    const [W, H] = lines[0].trim().split(' ').map(Number);
-    const R = lines.slice(1, 1 + H).map(clue);
-    const C = lines.slice(1 + H, 1 + H + W).map(clue);
-    const s = new Solver(W, H, R, C);
-    s.cap = s.work + left;
-    const p = Math.min(PROBE_CAP[k] ?? 24000, left);
-    const grid = s.run(p, Math.min(DFS_CAP[k] ?? 0, left));
-    left = s.cap - s.work;
-    const g = s.sol ?? grid;
+    if (left <= 0) break;
+    const cap = Math.min(cap1, left);
+    done[k] = solveOne(puzzles[k], CONFIG[0], cap);
+    left -= cap;
+  }
+  for (let c = 1; c < CONFIG.length && left > 200; c++) {
+    for (let k = 0; k < ids.length && left > 200; k++) {
+      if (done[k]) continue;
+      const cap = Math.min(RETRY_CAP, left);
+      done[k] = solveOne(puzzles[k], CONFIG[c], cap);
+      left -= cap;
+    }
+  }
+  if (process.env.NGRAM_DEBUG) console.error('left', left, 'solved', done.filter(Boolean).length);
+  for (let k = 0; k < ids.length; k++) {
+    const p = puzzles[k], g = done[k];
     let out = '';
-    for (let y = 0; y < H; y++) {
+    for (let y = 0; y < p.H; y++) {
       let row = '';
-      for (let x = 0; x < W; x++) row += g[y * W + x] === F ? '#' : '.';
+      for (let x = 0; x < p.W; x++) row += g && g[y * p.W + x] ? '#' : '.';
       out += row + '\n';
     }
-    mkdirSync(join(O, id), { recursive: true });
-    writeFileSync(join(O, id, 'solution.txt'), out);
+    mkdirSync(join(O, ids[k]), { recursive: true });
+    writeFileSync(join(O, ids[k], 'solution.txt'), out);
   }
 }
 
